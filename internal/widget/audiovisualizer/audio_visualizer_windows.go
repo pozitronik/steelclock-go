@@ -97,6 +97,9 @@ type Widget struct {
 
 	// Device change notification
 	deviceNotifyChan <-chan struct{} // Receives signal on audio device change
+
+	// When to look for the output that plays (follow.go)
+	follow follower
 }
 
 // New creates a new audio visualizer widget
@@ -358,6 +361,12 @@ func (w *Widget) Update() error {
 	// Reset error count on successful read
 	w.errorCount = 0
 
+	// The default output can stay silent while the sound plays on another one (SteelSeries Sonar,
+	// Voicemeeter, an app sent to another output): follow the output that plays.
+	if w.follow.observe(isSilent(leftSamples, rightSamples), time.Now()) {
+		w.audioCapture.followSound()
+	}
+
 	// If no samples, create silent buffers to allow peaks to decay
 	if len(leftSamples) == 0 {
 		leftSamples = make([]float32, 1024)  // Silent buffer (all zeros)
@@ -367,8 +376,14 @@ func (w *Widget) Update() error {
 	// Apply volume compensation to both channels
 	// WASAPI loopback captures audio AFTER system volume is applied,
 	// so we need to compensate to show visualization independent of volume level
-	volumePercent, _, err := w.volumeReader.GetVolume()
-	if err == nil && volumePercent > 1.0 { // Avoid division by very small numbers (1% minimum)
+	// The volume of the captured output, which is not always the default one.
+	volumePercent, ok := w.audioCapture.volumePercent()
+	if !ok && w.volumeReader != nil {
+		if v, _, err := w.volumeReader.GetVolume(); err == nil {
+			volumePercent, ok = v, true
+		}
+	}
+	if ok && volumePercent > 1.0 { // Avoid division by very small numbers (1% minimum)
 		// Multiply by (100.0 / volumePercent) to restore original signal
 		// Example: at 30% volume, multiply by 100/30 = 3.33x
 		gainFactor := float32(100.0 / volumePercent)
@@ -988,6 +1003,9 @@ type AudioCaptureWCA struct {
 	mmde          *wca.IMMDeviceEnumerator
 	bufferSize    uint32
 	sampleRate    uint32
+	// Channels per frame of the mix format, and the captured output's volume (optional)
+	channels int
+	aev      *wca.IAudioEndpointVolume
 }
 
 // initialize sets up WASAPI loopback capture
@@ -1016,12 +1034,22 @@ func (ac *AudioCaptureWCA) initialize() error {
 		ac.cleanup()
 		return err
 	}
+	if err := ac.open(mmd); err != nil {
+		ac.cleanup()
+		return err
+	}
+	return nil
+}
+
+// open starts the loopback capture of mmd, which it takes over (split from initialize so the capture can move to
+// another output). Called with ac.mu held and ac.mmde set.
+func (ac *AudioCaptureWCA) open(mmd *wca.IMMDevice) error {
 	ac.mmd = mmd
 
 	// Activate IAudioClient
 	var audioClientInterface *wca.IAudioClient
 	if err := mmd.Activate(wca.IID_IAudioClient, wca.CLSCTX_ALL, nil, &audioClientInterface); err != nil {
-		ac.cleanup()
+		ac.releaseCapture()
 		return fmt.Errorf("Activate IAudioClient failed: %w", err)
 	}
 	ac.audioClient = audioClientInterface
@@ -1029,10 +1057,18 @@ func (ac *AudioCaptureWCA) initialize() error {
 	// Get mix format
 	var wfx *wca.WAVEFORMATEX
 	if err := audioClientInterface.GetMixFormat(&wfx); err != nil {
-		ac.cleanup()
+		ac.releaseCapture()
 		return fmt.Errorf("GetMixFormat failed: %w", err)
 	}
 	ac.sampleRate = wfx.NSamplesPerSec
+	// A shared-mode mix format is 32-bit float with any number of channels (7.1 on Sonar's outputs).
+	ac.channels = int(wfx.NChannels)
+	if wfx.WBitsPerSample != 32 || ac.channels < 1 {
+		bits := wfx.WBitsPerSample
+		ole.CoTaskMemFree(uintptr(unsafe.Pointer(wfx)))
+		ac.releaseCapture()
+		return fmt.Errorf("unsupported mix format: %d channels of %d bits", ac.channels, bits)
+	}
 
 	// Initialize audio client in loopback mode
 	// AudclntStreamflagsLoopback = 0x00020000
@@ -1049,7 +1085,7 @@ func (ac *AudioCaptureWCA) initialize() error {
 		nil,
 	); err != nil {
 		ole.CoTaskMemFree(uintptr(unsafe.Pointer(wfx)))
-		ac.cleanup()
+		ac.releaseCapture()
 		return fmt.Errorf("Initialize failed: %w", err)
 	}
 
@@ -1057,26 +1093,101 @@ func (ac *AudioCaptureWCA) initialize() error {
 
 	// Get buffer size
 	if err := audioClientInterface.GetBufferSize(&ac.bufferSize); err != nil {
-		ac.cleanup()
+		ac.releaseCapture()
 		return fmt.Errorf("GetBufferSize failed: %w", err)
 	}
 
 	// Get capture client
 	var captureClient *wca.IAudioCaptureClient
 	if err := audioClientInterface.GetService(wca.IID_IAudioCaptureClient, &captureClient); err != nil {
-		ac.cleanup()
+		ac.releaseCapture()
 		return fmt.Errorf("GetService IAudioCaptureClient failed: %w", err)
 	}
 	ac.captureClient = captureClient
 
 	// Start capture
 	if err := audioClientInterface.Start(); err != nil {
-		ac.cleanup()
+		ac.releaseCapture()
 		return fmt.Errorf("Start failed: %w", err)
+	}
+
+	// The captured output's own volume for the compensation; without it the default output's is used.
+	var aev *wca.IAudioEndpointVolume
+	if err := mmd.Activate(wca.IID_IAudioEndpointVolume, wca.CLSCTX_ALL, nil, &aev); err == nil {
+		ac.aev = aev
 	}
 
 	ac.initialized = true
 	return nil
+}
+
+// followSound moves the capture to the loudest output that plays. Called while the captured output stays
+// silent: the music may play on another output than the default one Windows names, which the capture starts on.
+func (ac *AudioCaptureWCA) followSound() {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if !ac.initialized || ac.mmde == nil {
+		return
+	}
+	var dc *wca.IMMDeviceCollection
+	if err := ac.mmde.EnumAudioEndpoints(wca.ERender, wca.DEVICE_STATE_ACTIVE, &dc); err != nil {
+		return
+	}
+	defer dc.Release()
+	var count uint32
+	if err := dc.GetCount(&count); err != nil {
+		return
+	}
+	devices := make([]*wca.IMMDevice, 0, count)
+	peaks := make([]float32, 0, count)
+	for i := uint32(0); i < count && i < 64; i++ {
+		var mmd *wca.IMMDevice
+		if err := dc.Item(i, &mmd); err != nil {
+			continue
+		}
+		var peak float32
+		var meter *wca.IAudioMeterInformation
+		if err := mmd.Activate(wca.IID_IAudioMeterInformation, wca.CLSCTX_ALL, nil, &meter); err == nil {
+			_ = meter.GetPeakValue(&peak)
+			meter.Release()
+		}
+		devices = append(devices, mmd)
+		peaks = append(peaks, peak)
+	}
+	best := loudest(peaks)
+	for i, mmd := range devices {
+		if i != best {
+			mmd.Release()
+		}
+	}
+	if best < 0 {
+		return
+	}
+	ac.releaseCapture()
+	ac.initialized = false
+	if err := ac.open(devices[best]); err != nil {
+		log.Printf("[AUDIO-VIS] Could not capture the output that plays: %v", err)
+		// Back to the default output, as at the start.
+		if mmd, err := wcautil.GetDefaultRenderDevice(ac.mmde); err == nil {
+			_ = ac.open(mmd)
+		}
+		return
+	}
+	log.Printf("[AUDIO-VIS] Capturing the output that plays (peak %.2f)", peaks[best])
+}
+
+// volumePercent is the captured output's volume in percent.
+func (ac *AudioCaptureWCA) volumePercent() (float64, bool) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.aev == nil {
+		return 0, false
+	}
+	var level float32
+	if err := ac.aev.GetMasterVolumeLevelScalar(&level); err != nil {
+		return 0, false
+	}
+	return float64(level) * 100, true
 }
 
 // AUDCLNT_S_BUFFER_EMPTY is a success code indicating no audio data available
@@ -1126,13 +1237,14 @@ func (ac *AudioCaptureWCA) ReadSamples() ([]float32, []float32, error) {
 			break
 		}
 
-		// Convert samples to float32 (assuming format is float32 stereo interleaved: L-R-L-R)
-		// Extract both left and right channels
-		dataSlice := (*[1 << 30]float32)(unsafe.Pointer(pData))[:numFramesToRead*2]
-		for i := uint32(0); i < numFramesToRead; i++ {
-			leftSamples = append(leftSamples, dataSlice[i*2])     // Left channel
-			rightSamples = append(rightSamples, dataSlice[i*2+1]) // Right channel
+		// The front left and right of each frame, whatever the number of channels of the mix format. The data
+		// of a packet flagged silent is not read: Windows says to ignore it.
+		silent := flags&wca.AUDCLNT_BUFFERFLAGS_SILENT != 0 || pData == nil
+		var dataSlice []float32
+		if !silent {
+			dataSlice = unsafe.Slice((*float32)(unsafe.Pointer(pData)), int(numFramesToRead)*ac.channels)
 		}
+		leftSamples, rightSamples = appendFrames(leftSamples, rightSamples, dataSlice, int(numFramesToRead), ac.channels, silent)
 
 		_ = ac.captureClient.ReleaseBuffer(numFramesToRead)
 	}
@@ -1145,8 +1257,8 @@ func (ac *AudioCaptureWCA) ReadSamples() ([]float32, []float32, error) {
 	return leftSamples, rightSamples, nil
 }
 
-// cleanup releases COM resources
-func (ac *AudioCaptureWCA) cleanup() {
+// releaseCapture releases what open created and the captured device; the enumerator stays.
+func (ac *AudioCaptureWCA) releaseCapture() {
 	// Stop audio client before releasing
 	if ac.audioClient != nil {
 		_ = ac.audioClient.Stop()
@@ -1154,7 +1266,13 @@ func (ac *AudioCaptureWCA) cleanup() {
 
 	wcautil.SafeReleaseAudioClient(&ac.audioClient)
 	wcautil.SafeReleaseAudioCaptureClient(&ac.captureClient)
+	wcautil.SafeReleaseAudioEndpointVolume(&ac.aev)
 	wcautil.SafeReleaseMMDevice(&ac.mmd)
+}
+
+// cleanup releases COM resources
+func (ac *AudioCaptureWCA) cleanup() {
+	ac.releaseCapture()
 	wcautil.SafeReleaseMMDeviceEnumerator(&ac.mmde)
 }
 
